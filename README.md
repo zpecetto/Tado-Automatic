@@ -79,7 +79,7 @@ Exemple : en hiver, il fait 6 °C dehors et −3 °C est prévu dans les six pro
 ### Configuration
 
 1. Importer `Tado.json` et laisser le workflow désactivé pendant la configuration.
-2. Dans **Configuration Tado**, remplacer `YOUR_TADO_EMAIL`, `YOUR_TADO_PASSWORD`, `YOUR_CLIENT_ID`, `YOUR_HOME_ID`, `YOUR_ZONE_ID` et `YOUR_ID_TELEGRAM`.
+2. Dans **Configuration Tado**, remplacer `YOUR_TADO_EMAIL`, `YOUR_TADO_PASSWORD`, `YOUR_CLIENT_ID` et `YOUR_ID_TELEGRAM`. Voir [Identifiants Tado](#identifiants-tado) pour le `CLIENT_ID` public et la récupération de `HOME_ID` et `ZONE_ID` ; laisser ces deux valeurs en attente si elles sont encore inconnues.
 3. Dans **Configuration Logement**, renseigner `Lat` et `Lon` (valeurs neutres `0`), l'orientation des fenêtres, le fuseau horaire et les paramètres de confort.
 4. Dans **Lire météo**, remplacer `YOUR_CITY,COUNTRY_CODE`, sélectionner les credentials OpenWeatherMap et conserver **5 Day Forecast** avec le format **Metric** (°C).
 5. Sélectionner les credentials du bot dans les deux nœuds Telegram.
@@ -91,6 +91,150 @@ Exemple : en hiver, il fait 6 °C dehors et −3 °C est prévu dans les six pro
 Les données statiques conservent les tokens et l'historique dans votre instance lors des exécutions réussies du workflow publié. Les tests manuels ne sauvegardent pas cette mémoire : ils ne permettent pas de confirmer à eux seuls une humidité persistante entre plusieurs exécutions. Après un nouvel import, le parcours device code initialise l'authentification ; une exécution manuelle ne garantit pas que les nouveaux tokens seront conservés pour la prochaine exécution planifiée.
 
 Avec des prévisions fraîches et suffisamment complètes, `debug_previsions.utilisables` doit être `true` ; `quality.weather_is_forecast_estimate` indique si la température extérieure est estimée.
+
+### Identifiants Tado
+
+Les trois identifiants sont différents :
+
+| Champ dans Configuration Tado | Valeur à renseigner | Comment l’obtenir |
+|---|---|---|
+| `CLIENT_ID` | `1bb50063-6b0c-4d11-bd99-387f4a91cc46` | Identifiant OAuth **public** indiqué par [Tado dans son guide d’authentification](https://support.tado.com/en/articles/8565472-how-do-i-authenticate-to-access-the-rest-api). Il n’est pas propre à votre compte et aucun `client_secret` n’est nécessaire pour ce flux. |
+| `HOME_ID` | ID du logement | Champ `id` de l’entrée souhaitée dans `homes`, obtenu par `GET /me`. |
+| `ZONE_ID` | ID de la pièce | Champ `id` de la zone de type `HEATING`, obtenu par `GET /homes/{HOME_ID}/zones`. |
+
+#### Méthode recommandée : diagnostic n8n
+
+1. Importer le workflow désactivé. Dans **Configuration Tado**, renseigner l’adresse e-mail du compte Tado, le mot de passe et le `CLIENT_ID` public du tableau. Laisser `HOME_ID` et `ZONE_ID` avec leurs valeurs `YOUR_*` si les identifiants sont inconnus.
+2. Vérifier la connexion à Browserless dans **HTTP Request**. Le workflow utilise ce service pour le parcours de connexion au compte Tado si aucun jeton de renouvellement valide n’est disponible. Ne publier ni mot de passe, ni jeton Browserless, ni résultat d’exécution contenant des jetons OAuth.
+3. Ouvrir et exécuter le déclencheur **Diagnostic Tado (manuel)**. Dans l’exécution terminée, ouvrir **Résultat diagnostic Tado** → Output → JSON.
+4. Dans `logements_accessibles`, repérer le logement voulu par son `name` et copier son `id` dans `HOME_ID` (le conserver comme chaîne de caractères dans le nœud de configuration). Au premier passage, l’appel aux zones peut échouer si `HOME_ID` vaut encore `YOUR_HOME_ID` ; le résultat de `/me` permet néanmoins de le corriger.
+5. Relancer le diagnostic. Dans `zones_disponibles`, repérer le `name` de la pièce voulue et vérifier `type: HEATING`. Copier son champ `id` dans `ZONE_ID` (et non sa position dans le tableau ni le numéro de série du thermostat).
+6. Relancer le diagnostic : `statut: ZONE_CONFIGUREE_TROUVEE` et `zone_selectionnee` doivent confirmer la pièce. Si le compte contient plusieurs logements ou pièces, la sélection reste manuelle. Vérifier ensuite les mesures lors de la lecture de la zone.
+
+Exemple fictif d’une sortie de diagnostic :
+
+```json
+{
+  "logements_accessibles": [{"id": 123456, "name": "Logement exemple"}],
+  "zones_disponibles": [{"id": 3, "name": "Salon exemple", "type": "HEATING"}]
+}
+```
+
+Dans cet exemple uniquement : `HOME_ID = 123456`, `ZONE_ID = 3`. Ne pas recopier ces deux valeurs fictives dans une installation réelle. Le diagnostic n’applique aucune consigne et n’envoie pas d’alerte ; l’authentification peut devoir être renouvelée après des tests manuels car n8n ne persiste pas leur mémoire statique.
+
+### API REST Tado
+
+L’adresse de base est [https://my.tado.com/api/v2](https://my.tado.com/api/v2). Il s’agit du préfixe des endpoints, pas d’une page de documentation interactive. Les identifiants et jetons sont distincts : `login.tado.com` sert à s’authentifier, `my.tado.com` à interroger ou piloter le logement. Les appels REST ci-dessous nécessitent l’en-tête HTTP `Authorization: Bearer <ACCESS_TOKEN>` ; les appels OAuth utilisent des paramètres encodés en formulaire.
+
+#### Authentification OAuth 2.0 : Device Code
+
+Le flux password grant n’est plus celui à utiliser. Tado documente le Device Code Flow pour les intégrations tierces. Procédure :
+
+1. `POST https://login.tado.com/oauth2/device_authorize` avec `client_id` et `scope=offline_access` pour obtenir `device_code`, `user_code`, l’URL de validation et les délais `interval` / `expires_in`.
+2. Ouvrir l’URL `verification_uri_complete` dans un navigateur et se connecter au compte Tado pour autoriser l’accès. Confirmer le code au besoin. Le nœud **HTTP Request** de ce projet tente cette étape via Browserless ; un échec peut imposer une validation manuelle ou une adaptation de l’automatisation.
+3. Demander les jetons sur `POST https://login.tado.com/oauth2/token` avec `client_id`, `device_code` et `grant_type=urn:ietf:params:oauth:grant-type:device_code`. Attendre la confirmation et respecter l’intervalle retourné en cas de réponse `authorization_pending`, sans dépasser l’expiration du code.
+4. Utiliser l’`access_token` comme jeton Bearer. Tado indique une courte durée de vie (10 minutes) : réutiliser le même jeton pendant une exécution et respecter l’expiration. Le `refresh_token` permet de demander un nouveau jeton d’accès sans refaire l’autorisation. Le jeton de renouvellement est rotatif : conserver le nouveau après chaque renouvellement ; ne pas réutiliser l’ancien. Le guide indique une validité maximale de 30 jours pour un jeton de renouvellement inutilisé.
+
+| Endpoint OAuth | Nœud du workflow | Utilité |
+|---|---|---|
+| `POST /oauth2/device_authorize` | Demander nouveau device code | Initier l’autorisation utilisateur. |
+| `POST /oauth2/token` (device code) | Code in JavaScript | Échanger un code autorisé contre les jetons. |
+| `POST /oauth2/token` (`grant_type=refresh_token`) | Tado Refresh Token | Renouveler l’accès : envoyer `client_id` et `refresh_token`, puis conserver les nouveaux jetons. |
+
+L’exécution actuelle tente un échange après Browserless, plutôt qu’une boucle de polling OAuth complète. En cas d’autorisation en attente ou d’expiration, vérifier que la validation a réussi avant de relancer. Consulter le [guide officiel OAuth](https://support.tado.com/en/articles/8565472-how-do-i-authenticate-to-access-the-rest-api).
+
+#### Méthode alternative : tester l’API soi-même avec curl
+
+Les commandes suivantes illustrent le flux manuel dans un terminal Bash avec `curl`. Exécuter localement, seul, sans partager les réponses OAuth. Le code d’appareil et le jeton d’accès sont à renseigner à partir des réponses obtenues ; jamais dans le dépôt. Ne pas renouveler manuellement le même refresh token que celui d’un n8n actif, car sa rotation l’invaliderait.
+
+```bash
+CLIENT_ID='1bb50063-6b0c-4d11-bd99-387f4a91cc46'
+curl -sS -X POST 'https://login.tado.com/oauth2/device_authorize' \
+  --data-urlencode "client_id=$CLIENT_ID" \
+  --data-urlencode 'scope=offline_access'
+```
+
+Ouvrir `verification_uri_complete`, se connecter et autoriser. Saisir ensuite le `device_code` de la première réponse (pas le `user_code` affiché à l’utilisateur).
+
+```bash
+read -rsp 'Device code : ' DEVICE_CODE; echo
+curl -sS -X POST 'https://login.tado.com/oauth2/token' \
+  --data-urlencode "client_id=$CLIENT_ID" \
+  --data-urlencode "device_code=$DEVICE_CODE" \
+  --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:device_code'
+unset DEVICE_CODE
+```
+
+Lorsque l’autorisation est accordée et la réponse réussie, reprendre l’`access_token` de cette réponse en privé. Les requêtes suivantes lisent uniquement des données ; elles n’envoient aucune consigne.
+
+```bash
+read -rsp 'Access token : ' ACCESS_TOKEN; echo
+API='https://my.tado.com/api/v2'
+curl -sS -H "Authorization: Bearer $ACCESS_TOKEN" "$API/me"
+# Dans homes, relever l'id du logement souhaité.
+read -rp 'HOME_ID : ' HOME_ID
+curl -sS -H "Authorization: Bearer $ACCESS_TOKEN" "$API/homes/$HOME_ID/zones"
+# Dans la liste, relever l'id de la pièce HEATING.
+read -rp 'ZONE_ID : ' ZONE_ID
+curl -sS -i -H "Authorization: Bearer $ACCESS_TOKEN" \
+  "$API/homes/$HOME_ID/zones/$ZONE_ID/state"
+unset ACCESS_TOKEN
+```
+
+`-i` affiche notamment les en-têtes HTTP et le quota restant. Si le jeton expire, reprendre le parcours OAuth ou utiliser le renouvellement documenté par Tado. Fermer le terminal et ne pas conserver de captures contenant le jeton.
+
+#### Endpoints REST consommés par le workflow
+
+| Méthode et chemin relatif à `/api/v2` | Nœud | Description |
+|---|---|---|
+| `GET /me` | Lire compte Tado | Liste notamment les logements accessibles. Diagnostic uniquement. |
+| `GET /homes/{HOME_ID}/zones` | Lister zones Tado | Renvoie les zones et leurs identifiants, noms et types. Diagnostic uniquement. |
+| `GET /homes/{HOME_ID}/zones/{ZONE_ID}/state` | Lire état zone Tado | Lit l’état de la zone : mesures, consigne, chauffage et éventuel signal fenêtre. À chaque contrôle planifié. |
+| `PUT /homes/{HOME_ID}/zones/{ZONE_ID}/overlay` | Appliquer overlay Tado | Écrit une nouvelle consigne en mode `HEATING`, `ON`, seulement quand la décision est `UPDATE`. |
+
+Exemple de corps JSON d’un overlay (illustration de l’écriture effectuée par n8n, pas une requête à lancer pendant le diagnostic) :
+
+```json
+{
+  "setting": {"type": "HEATING", "power": "ON", "temperature": {"celsius": 20.5}},
+  "termination": {"type": "TADO_MODE"}
+}
+```
+
+Le workflow pilote uniquement une zone compatible `HEATING`. Il ne prend pas en charge automatiquement tous les types d’appareils Tado, et l’API REST n’est pas officiellement prise en charge pour les intégrations tierces : les comportements peuvent évoluer. Tado indique HomeKit pour V3/V3+ et Matter pour Tado X comme alternatives locales ; ce projet n’implémente pas ces API locales.
+
+#### Quotas, fréquence et erreurs HTTP
+
+Limites annoncées par Tado dans sa [documentation française sur l’API REST](https://support.tado.com/fr/articles/12165739-limitation-de-l-utilisation-de-l-api-rest) (consultée le 15/12/2026) :
+
+| Compte | Limite quotidienne REST |
+|---|---:|
+| Sans Auto-Assist / AI Assist | 100 requêtes |
+| Avec Auto-Assist ou AI Assist | 20 000 requêtes |
+
+Le quota s’apprécie au niveau du compte, pas par nœud ni par zone. Pour une zone et une journée normale de 24 heures :
+
+| Fréquence | Lectures d’état | Écritures au maximum | Total REST du contrôle planifié |
+|---|---:|---:|---:|
+| 30 min (défaut) | 48 | 48 | 48 à 96 |
+| 60 min | 24 | 24 | 24 à 48 |
+
+Ces chiffres supposent un appel de lecture par cycle et au plus un appel d’écriture. Ils n’incluent ni les diagnostics (2 appels REST par diagnostic complet), ni les autres intégrations du compte, ni les réessais. Les requêtes OAuth et les appels OpenWeatherMap, Browserless ou Telegram ne figurent pas dans ce calcul des endpoints `/api/v2` ; les services d’authentification ont aussi leurs propres limites. Une journée de changement d’heure peut comporter un nombre différent de déclenchements.
+
+Sans abonnement, le réglage de 30 min peut donc approcher la limite. Pour économiser les appels, employer une fréquence d’une heure si nécessaire (`0 0 * * * *` dans **Schedule Trigger1**), éviter les diagnostics répétés et ne pas dupliquer le workflow pour plusieurs zones sans recalculer la consommation. La fréquence affecte aussi le délai de détection de fenêtre et de confirmation d’humidité. Le code évite déjà les écritures inutiles, mais il n’intègre pas de pause adaptative globale jusqu’au renouvellement du quota.
+
+Examiner le header `ratelimit` renvoyé par Tado. Exemple fictif : `"perday";r=12` signifie qu’il reste 12 appels. `"perday";r=0;t=600` indique un quota épuisé et une réinitialisation attendue après 600 secondes. Dans n8n, regarder `ratelimit` (diagnostic) ou `quality.tado_rate_limit` (lecture fusionnée).
+
+| Code HTTP | Signification et action |
+|---|---|
+| `200` / autres `2xx` | Appel réussi ; vérifier les données retournées. |
+| `400` | Paramètre, corps ou requête invalide ; vérifier le format et les valeurs. |
+| `401` | Accès non autorisé (souvent jeton invalide/expiré) ; renouveler l’authentification. |
+| `403` | Accès refusé ; vérifier les droits du compte. |
+| `404` | Ressource introuvable ; vérifier notamment le logement et la zone via le diagnostic. |
+| `429` | Limite de requêtes dépassée ; consulter `ratelimit`, arrêter les appels répétés et attendre le délai de réinitialisation. Si nécessaire, désactiver temporairement le workflow. |
+
+Si la lecture Tado échoue avec `429`, **Fusionner données** signale `TADO_QUOTA_ATTEINT` et **Décision chauffage** ignore l’ajustement, faute de mesures fiables. La branche de diagnostic affiche `QUOTA_TADO_ATTEINT`. Le chauffage continue selon son propre fonctionnement Tado ; n8n ne garantit pas une nouvelle consigne pendant cette indisponibilité.
 
 ### Réglages principaux
 
@@ -195,7 +339,7 @@ Example: winter, 6 °C outside and −3 °C forecast within the next six hours. 
 ### Configuration
 
 1. Import `Tado.json` and leave the workflow inactive during configuration.
-2. In **Configuration Tado**, replace `YOUR_TADO_EMAIL`, `YOUR_TADO_PASSWORD`, `YOUR_CLIENT_ID`, `YOUR_HOME_ID`, `YOUR_ZONE_ID` and `YOUR_ID_TELEGRAM`.
+2. In **Configuration Tado**, replace `YOUR_TADO_EMAIL`, `YOUR_TADO_PASSWORD`, `YOUR_CLIENT_ID` and `YOUR_ID_TELEGRAM`. See [Tado identifiers](#tado-identifiers) for the public client ID and how to obtain `HOME_ID` and `ZONE_ID`.
 3. In **Configuration Logement**, enter `Lat` and `Lon` (neutral default values: `0`), window orientation, time zone and comfort settings.
 4. In **Lire météo**, replace `YOUR_CITY,COUNTRY_CODE`, select your OpenWeatherMap credentials and keep **5 Day Forecast** with the **Metric** format (°C).
 5. Select your bot credentials in both Telegram nodes.
@@ -207,6 +351,60 @@ Example: winter, 6 °C outside and −3 °C forecast within the next six hours. 
 Static data stores tokens and history in your instance after successful executions of the published workflow. Manual tests do not persist this memory: they cannot by themselves confirm sustained humidity across executions. After a fresh import, the device code flow initializes authentication; a manual execution does not guarantee that newly obtained tokens will be retained for the next scheduled execution.
 
 With fresh forecasts and sufficient time-slot coverage, `debug_previsions.utilisables` should be `true`; `quality.weather_is_forecast_estimate` indicates whether outdoor temperature is estimated.
+
+### Tado identifiers
+
+| Configuration Tado field | Value / how to get it |
+|---|---|
+| `CLIENT_ID` | `1bb50063-6b0c-4d11-bd99-387f4a91cc46` — the **public** OAuth client identifier published in [Tado's authentication guide](https://support.tado.com/en/articles/8565472-how-do-i-authenticate-to-access-the-rest-api). It is not a personal account ID or a password. No `client_secret` is needed for this flow. |
+| `HOME_ID` | Choose the actual home’s `id` from `homes` in `GET /me`. |
+| `ZONE_ID` | Choose the actual `HEATING` room’s `id` from `GET /homes/{HOME_ID}/zones`. |
+
+#### Recommended: n8n diagnostics
+
+1. Import the inactive workflow. Set the Tado email, password and public client ID in **Configuration Tado**. Leave unknown home and zone IDs as placeholders initially; configure Browserless in **HTTP Request**.
+2. Run **Diagnostic Tado (manuel)** and inspect **Résultat diagnostic Tado**, Output → JSON. Select the home from `logements_accessibles` by name and copy its `id` into `HOME_ID`. The zone request may fail on the first attempt because the home is still a placeholder; the account response can still identify it.
+3. Run the diagnostic again. Choose the intended room in `zones_disponibles`, check `type: HEATING`, then copy its `id` into `ZONE_ID`. Neither the room’s array position nor its thermostat serial number is a zone ID.
+4. Repeat until `statut` is `ZONE_CONFIGUREE_TROUVEE` and `zone_selectionnee` confirms your choice. Diagnostics are read-only with respect to heating and do not send alerts. They do not prove that the room measurements are available. Manual tests may not persist the authentication state.
+
+The [French API section](#api-rest-tado) includes runnable curl examples using generic values and secrets supplied privately at runtime. Never publish actual home or zone IDs, OAuth tokens, account credentials or configured workflow exports.
+
+### Tado REST API
+
+Base URL: [https://my.tado.com/api/v2](https://my.tado.com/api/v2), the endpoint prefix rather than an interactive API documentation page. OAuth uses `login.tado.com`; authenticated REST requests use `my.tado.com` with `Authorization: Bearer <ACCESS_TOKEN>`.
+
+#### OAuth device authorization
+
+Tado has moved from the password grant to Device Code Flow. Follow the [official guide](https://support.tado.com/en/articles/8565472-how-do-i-authenticate-to-access-the-rest-api):
+
+- `POST https://login.tado.com/oauth2/device_authorize` with `client_id` and `scope=offline_access` obtains device/user codes, browser verification URL and timing information.
+- Open `verification_uri_complete`, sign in to Tado and approve the request. This workflow attempts browser authorization via Browserless. If it fails, manual approval or changes to the browser automation may be needed.
+- Exchange the `device_code` using `POST https://login.tado.com/oauth2/token` with `client_id` and `grant_type=urn:ietf:params:oauth:grant-type:device_code`. Respect `interval`/`expires_in` if approval is pending. The current workflow attempts this exchange after Browserless; it does not implement a full OAuth polling loop.
+- Use the short-lived access token for multiple REST calls within a run (Tado documents 10 minutes). Renew through the same token endpoint with `client_id`, `grant_type=refresh_token` and `refresh_token`. The returned refresh token replaces the old one immediately; unused refresh tokens are valid for up to 30 days according to the guide. Never reuse a refresh token already rotated by an active n8n workflow.
+
+#### Endpoint reference
+
+| Method and path relative to `/api/v2` | Node | Purpose |
+|---|---|---|
+| `GET /me` | Lire compte Tado | Read available homes (diagnostics only). |
+| `GET /homes/{HOME_ID}/zones` | Lister zones Tado | List available zones, their IDs, names and types (diagnostics only). |
+| `GET /homes/{HOME_ID}/zones/{ZONE_ID}/state` | Lire état zone Tado | Read zone measurements, target and heating/window state on each scheduled run. |
+| `PUT /homes/{HOME_ID}/zones/{ZONE_ID}/overlay` | Appliquer overlay Tado | Write a `HEATING` / `ON` setpoint when the decision is `UPDATE`, with `TADO_MODE` termination. |
+
+The project targets compatible `HEATING` zones, not all Tado devices. The cloud REST API is not officially supported for third-party integrations; local alternatives mentioned by Tado are HomeKit for V3/V3+ and Matter for Tado X, neither implemented here.
+
+#### Rate limits and troubleshooting
+
+As documented by [Tado’s REST API usage policy](https://help.tado.com/en/articles/12165739-limitation-for-rest-api-usage), checked December 15, 2026: 100 REST requests per day without an Auto-Assist or AI Assist subscription, and 20,000 per day with either subscription.
+
+| Schedule, single zone | Reads / normal 24-hour day | Maximum writes | Planned REST call range |
+|---|---:|---:|---:|
+| Every 30 minutes (default) | 48 | 48 | 48–96 |
+| Every 60 minutes | 24 | 24 | 24–48 |
+
+These estimates exclude diagnostics (2 REST calls each), other integrations on the account and retries. The OAuth, weather, Browserless and Telegram endpoints are outside this calculation of `/api/v2` calls; authentication also has its own limits. DST days may have a different run count. Without a subscription, consider changing **Schedule Trigger1** to `0 0 * * * *` to leave more quota, while noting that alert and response timing will become slower. Avoid repeated diagnostic runs and duplicate controllers. This workflow avoids unnecessary writes but does not implement a global adaptive quota pause.
+
+Check `ratelimit` in the diagnostic output or `quality.tado_rate_limit` in merged zone data: `r` is the remaining request count; `t` indicates seconds until replenishment when supplied. For HTTP `401`, renew authentication; `403`, check access permissions; `404`, verify home/zone IDs; `400`, check request parameters; `429`, stop repeated calls and wait for renewal (temporarily deactivate the workflow if needed). A failed zone read caused by `429` produces `TADO_QUOTA_ATTEINT` and prevents new setpoints based on invalid data; diagnostics use `QUOTA_TADO_ATTEINT`.
 
 ### Main settings
 
@@ -348,6 +546,10 @@ Confirmation uses sensor measurement timestamps: reading the same sample repeate
 - [Adaptive night setpoints and aligned scheduling](#update-2026-12-15--adaptive-night-setpoints-and-aligned-scheduling) — dynamic night target, aligned cron, anonymized export, 22 offline scenarios.
 
 ### Références / References
+
+- [Tado — Adresse de base API REST / REST API base URL](https://my.tado.com/api/v2)
+- [Tado — Limitation de l’utilisation de l’API REST](https://support.tado.com/fr/articles/12165739-limitation-de-l-utilisation-de-l-api-rest)
+- [Tado — REST API usage limits (English)](https://help.tado.com/en/articles/12165739-limitation-for-rest-api-usage)
 
 - [Tado — REST API](https://help.tado.com/en/collections/15124268-rest-api)
 - [Tado — Device code authentication and refresh tokens](https://help.tado.com/en/articles/8565472-how-do-i-authenticate-to-access-the-rest-api)
