@@ -10,7 +10,60 @@ Workflow n8n pour adapter une zone de chauffage Tado à la température intérie
 
 [Tado.json](Tado.json) contient 32 éléments : 30 nœuds de workflow et 2 notes explicatives. L'export est désactivé et anonymisé : aucune donnée épinglée, aucun identifiant de credential, token de session ou état d'exécution n'est inclus.
 
-### Changements
+### Nouveautés du 15/12/2026 — Nuit adaptative et planification précise
+
+La consigne de nuit n'est plus fixe : elle s'adapte à la saison et au froid actuel ou prévu lorsque le logement est occupé. Les températures du tableau sont des **consignes de confort**, pas des températures intérieures garanties.
+
+| Température extérieure de référence | Hiver (déc.–fév.) | Printemps (mars–mai) | Été (juin–août) | Automne (sept.–nov.) |
+|---:|---:|---:|---:|---:|
+| ≥ 10 °C | 19,5 °C | 18,5 °C | 18 °C | 19 °C |
+| 5 °C | 20 °C | 19 °C | 18,5 °C | 19,5 °C |
+| 0 °C | 20,5 °C | 19,5 °C | 19 °C | 20 °C |
+| ≤ −5 °C | 21 °C | 20 °C | 19,5 °C | 20,5 °C |
+| Météo indisponible | 20 °C | 19 °C | 18,5 °C | 19,5 °C |
+
+Ce tableau donne le plancher nocturne à partir de 23 h, avec les paramètres par défaut, avant toute anticipation du réveil. Entre 22 h et 23 h, la base augmente de 0,5 °C. La phase nocturne se poursuit jusqu'à 6 h en semaine et 8 h le week-end (heures configurables).
+
+1. Le code retient la plus basse des températures disponibles : température extérieure valide et minimum des prévisions proches suffisamment complètes et fraîches (6 heures par défaut, 6 à 12 heures configurables).
+2. La correction est `clamp((10 - température_de_référence) / 10, 0, 1.5)`. Elle progresse de 0,1 °C par degré extérieur en dessous de 10 °C, jusqu'à +1,5 °C. Sans aucune météo exploitable, elle vaut +0,5 °C.
+3. Le code ajoute cette correction et `COMFORT_OFFSET_C` à la base saisonnière. L'offset ne peut pas faire descendre la cible sous cette base. La consigne est bornée par les limites Tado et le plafond logiciel de 22 °C, puis arrondie au palier autorisé le plus proche (0,5 °C dans la plage de confort).
+4. Le plancher dynamique empêche les réductions solaire, météo et tendance ou les modes éco de faire descendre la consigne nocturne en dessous de la cible occupée. Le retour depuis une ancienne consigne trop basse peut passer outre le délai minimum et le seuil d'écart. Le préchauffage du matin peut, lui, dépasser ce plancher.
+5. Les exceptions restent prioritaires : fenêtre ouverte (réduction temporaire à `Min_thérmostat`), absence (règles d'absence conservées), arrêt manuel lorsque `RESPECT_MANUAL_OFF` s'applique et absence de données Tado valides (aucune commande). En journée, les règles habituelles restent en vigueur.
+
+Exemple : en hiver, il fait 6 °C dehors et −3 °C est prévu dans les six prochaines heures. La référence est −3 °C, la base après 23 h est 19,5 °C et la correction +1,3 °C. Après arrondi au demi-degré, la consigne est 21 °C.
+
+**Planificateur :** le déclencheur utilise désormais le cron n8n `0 0,30 * * * *` (seconde 0, minutes 0 et 30). Il est aligné sur l'heure et la demi-heure selon le fuseau de planification de n8n, plutôt que sur l'instant d'activation. Les horaires de confort utilisent séparément `TIMEZONE` (Europe/Paris par défaut).
+
+**Diagnostic nocturne :** dans la sortie du nœud Décision chauffage, `debug_thermique` indique notamment `nuit_dynamique`, `base_nocturne_c`, `temperature_reference_nocturne_c`, `minimum_prevu_nocturne_c`, `correction_froid_nocturne_c`, `secours_meteo_nocturne`, `plancher_nocturne_c`, `plancher_nocturne_applique` et `exception_fenetre_nocturne`. Le champ `cible` est la consigne calculée finale ; `action` indique si une commande est requise.
+
+**Migration :** le dépôt conserve le diagnostic manuel, les notes explicatives et les champs météo en °C. L'export est anonymisé : aucun compte, mot de passe, ID logement/zone/chat, jeton Browserless, référence de credential, mesure personnelle ou état d'exécution n'est repris de l'installation. La ville et les coordonnées sont à configurer ; l'azimut de 180° est un exemple générique, pas l'orientation d'un logement réel. Ne pas publier les identifiants après configuration. Renouveler les secrets s'ils ont déjà été partagés et les stocker dans un mécanisme sécurisé de votre installation.
+
+**Tests :** exécuter `node test-decision.cjs` (Node.js, sans dépendance). Les 22 scénarios de décision hors ligne vérifient les saisons, les prévisions froides, la météo absente/périmée/désactivée, l'absence, la fenêtre, l'arrêt manuel, les limites de délai et les données Tado indisponibles. Le test vérifie aussi la syntaxe des nœuds Code, les connexions et l'état désactivé de l'export. Aucun appel réel à Tado, Telegram, OpenWeatherMap ou Browserless n'est effectué.
+
+### À quoi servent les nœuds ?
+
+| Nœud(s) | Rôle |
+|---|---|
+| Schedule Trigger1 | Lance le contrôle à HH:00 et HH:30. |
+| Diagnostic Tado (manuel), Activer diagnostic | Lance le mode diagnostic sans piloter le chauffage. |
+| Configuration Tado | Identifiants et zone cible ; expression qui sélectionne le mode diagnostic. |
+| Configuration Logement | Géolocalisation météo/solaire, horaires, seuils et paramètres de confort et d'alerte. |
+| Tado Refresh Token, Vérification Token | Réutilise ou renouvelle le token de session ; choisit le parcours de réautorisation si nécessaire. |
+| Demander nouveau device code, HTTP Request, Code in JavaScript | Demande un device code, passe par Browserless puis récupère le token et revient à la vérification. |
+| Session Tado, Mode diagnostic ? | Fournit la session commune et oriente l'exécution vers le diagnostic ou le chauffage. |
+| Lire compte Tado, Lister zones Tado, Résultat diagnostic Tado | Vérifie les logements accessibles et les zones HEATING, signale les erreurs de configuration. |
+| Lire état zone Tado | Récupère les mesures intérieures, le signal fenêtre, la consigne et l'état du thermostat. |
+| Lire météo | Récupère les prévisions OpenWeatherMap sur cinq jours, en unités métriques. |
+| Fusionner données | Normalise et contrôle la fraîcheur des données, prépare les mesures et les prévisions ; utilise le cache météo si valide. |
+| Décision chauffage | Calcule la consigne, applique les règles de confort et de sécurité, évalue l'humidité, détermine les actions et messages. |
+| Action = UPDATE ? | Sépare une consigne à appliquer d'une décision sans modification. |
+| Appliquer overlay Tado | Envoie la nouvelle consigne en mode ON via l'API Tado. |
+| Mémoriser update, Aucune modification nécessaire, Journal décision | Enregistre l'ajustement réussi ou l'absence de changement et expose le résultat. |
+| Humiditer, Send a text message, Mémoriser alerte humidité | Filtre les alertes, envoie le message Telegram et mémorise l'envoi réussi. |
+| Fenêtre ouverte à signaler ?, Telegram fenêtre ouverte, Mémoriser alerte fenêtre | Gère la notification d'ouverture et les rappels anti-spam. |
+| Mode d’emploi, Comprendre les alertes | Notes explicatives dans l'éditeur n8n, sans exécution. |
+
+### Fonctionnalités conservées
 
 - Diagnostic manuel du compte et des zones Tado, avec vérification du couple `HOME_ID` / `ZONE_ID` et du type `HEATING`.
 - Erreurs HTTP et absence de notification expliquées dans la sortie : `tado_error_code`, `tado_error_message` et `humidity_alert_blocked_reason`.
@@ -33,7 +86,7 @@ Workflow n8n pour adapter une zone de chauffage Tado à la température intérie
 6. Dans **HTTP Request**, configurer Browserless et remplacer `YOUR_BROWSERLESS_TOKEN`. Ce nœud sert à la récupération de l'authentification Tado par device code.
 7. Exécuter **Diagnostic Tado (manuel)**, puis ouvrir **Résultat diagnostic Tado**. Si `HOME_ID` est inconnu, commencer par relever le bon `id` dans `logements_accessibles`, le renseigner et relancer le diagnostic. Choisir ensuite l'`id` de la pièce de type `HEATING` dans `zones_disponibles` et le reporter dans `ZONE_ID`. Ne pas utiliser le rang de la pièce dans la liste.
 8. Relancer le diagnostic jusqu'à obtenir `ZONE_CONFIGUREE_TROUVEE`. Ce résultat confirme l'existence et le type de la pièce, pas encore la disponibilité de ses mesures. La branche de diagnostic n'applique aucune consigne et n'envoie aucun message Telegram. Conserver l'expression du champ `DIAGNOSTIC_TADO` : le déclencheur manuel l'active, le planificateur utilise la branche de chauffage.
-9. Publier/activer le workflow une fois les réglages vérifiés. Le planificateur fonctionne toutes les 30 minutes et peut appliquer une consigne réelle. Consulter sa première exécution : `tado_api_ok` doit être `true`, `quality.humidity_valid` doit être `true` et les mesures doivent être présentes. Lors d'une migration, désactiver l'ancien workflow pour ne garder qu'un contrôleur de la zone.
+9. Publier/activer le workflow une fois les réglages vérifiés. Le planificateur fonctionne à chaque heure et demi-heure et peut appliquer une consigne réelle. Consulter sa première exécution : `tado_api_ok` doit être `true`, `quality.humidity_valid` doit être `true` et les mesures doivent être présentes. Lors d'une migration, désactiver l'ancien workflow pour ne garder qu'un contrôleur de la zone.
 
 Les données statiques conservent les tokens et l'historique dans votre instance lors des exécutions réussies du workflow publié. Les tests manuels ne sauvegardent pas cette mémoire : ils ne permettent pas de confirmer à eux seuls une humidité persistante entre plusieurs exécutions. Après un nouvel import, le parcours device code initialise l'authentification ; une exécution manuelle ne garantit pas que les nouveaux tokens seront conservés pour la prochaine exécution planifiée.
 
@@ -77,7 +130,56 @@ n8n workflow that adjusts a Tado heating zone based on indoor temperature, weath
 
 [Tado.json](Tado.json) contains 32 elements: 30 workflow nodes and 2 explanatory sticky notes. The export is inactive and anonymized: it includes no pinned data, credential identifiers, session tokens or execution state.
 
-### Changes
+### Update 2026-12-15 — Adaptive night setpoints and aligned scheduling
+
+Occupied night targets now depend on the season and the coldest current or upcoming outdoor temperature rather than a fixed threshold. These are **comfort setpoints**, not guaranteed indoor temperatures.
+
+| Reference outdoor temperature | Winter (Dec–Feb) | Spring (Mar–May) | Summer (Jun–Aug) | Autumn (Sep–Nov) |
+|---:|---:|---:|---:|---:|
+| ≥ 10 °C | 19.5 °C | 18.5 °C | 18 °C | 19 °C |
+| 5 °C | 20 °C | 19 °C | 18.5 °C | 19.5 °C |
+| 0 °C | 20.5 °C | 19.5 °C | 19 °C | 20 °C |
+| ≤ −5 °C | 21 °C | 20 °C | 19.5 °C | 20.5 °C |
+| Weather unavailable | 20 °C | 19 °C | 18.5 °C | 19.5 °C |
+
+This table shows the default occupied night floor from 23:00, before morning preheating. Between 22:00 and 23:00, add 0.5 °C to the base. Late-night hours end at 06:00 on weekdays and 08:00 on weekends by default.
+
+- The reference is the colder of the valid outdoor temperature and the minimum of sufficiently complete, fresh near-term forecasts (6 hours by default, configurable up to 12).
+- The cold adjustment is `clamp((10 - reference) / 10, 0, 1.5)`, or +0.5 °C when neither source is available. The seasonal base and `COMFORT_OFFSET_C` are combined with this adjustment. A negative offset cannot lower the target below the seasonal base. The result is bounded by the thermostat limits and the 22 °C software cap, then rounded to the nearest supported step.
+- During occupied nights, solar, trend and forecast reductions and ECO modes cannot go below the dynamic floor. A target below that floor can bypass the minimum update delay and delta. Morning preheating can exceed the floor.
+- Open-window protection, absence rules, applicable manual OFF protection and invalid Tado data remain exceptions. Daytime rules are unchanged.
+
+Example: winter, 6 °C outside and −3 °C forecast within the next six hours. The reference is −3 °C, the seasonal late-night base is 19.5 °C, the boost is 1.3 °C and the rounded setpoint is 21 °C.
+
+**Schedule:** n8n cron expression `0 0,30 * * * *` runs at minute 00 and 30 of each hour according to the n8n scheduling timezone instead of counting from the activation time. Comfort calculations separately use `TIMEZONE` (Europe/Paris by default).
+
+**Troubleshooting:** inspect `debug_thermique` for `nuit_dynamique`, `base_nocturne_c`, `temperature_reference_nocturne_c`, `minimum_prevu_nocturne_c`, `correction_froid_nocturne_c`, `secours_meteo_nocturne`, `plancher_nocturne_c`, `plancher_nocturne_applique` and `exception_fenetre_nocturne`. The output fields `cible` and `action` contain the final requested target and whether an update is needed.
+
+**Migration and privacy:** the public workflow retains manual diagnostics, sticky notes and metric weather settings. No real account, password, home/zone/chat IDs, Browserless token, credential reference, personal sensor reading or runtime state is included. Configure the city and coordinates locally; the 180° azimuth is a generic example, not a real home's orientation. Never publish configured credentials; rotate previously exposed secrets and use secure secret storage.
+
+**Tests:** run `node test-decision.cjs` (Node.js, no dependencies). The 22 offline decision scenarios cover all seasons, cold forecasts, missing/stale/disabled forecasts, occupancy, windows, manual OFF, update cooldown and invalid Tado data. Code node syntax, connections and inactive export status are also checked. No live service requests are made.
+
+### What each node does
+
+| Node(s) | Purpose |
+|---|---|
+| Schedule Trigger1 | Starts the control process at HH:00 and HH:30. |
+| Diagnostic Tado (manuel), Activer diagnostic | Starts diagnostics without controlling heating. |
+| Configuration Tado, Configuration Logement | Account and target zone settings; location, schedules, comfort and alert settings. |
+| Tado Refresh Token, Vérification Token | Refreshes/checks the token and branches to reauthorization if necessary. |
+| Demander nouveau device code, HTTP Request, Code in JavaScript | Requests a device code, uses Browserless, then acquires a session token and returns to token verification. |
+| Session Tado, Mode diagnostic ? | Shares the session and routes to diagnostics or heating. |
+| Lire compte Tado, Lister zones Tado, Résultat diagnostic Tado | Checks homes and HEATING zones; reports configuration problems. |
+| Lire état zone Tado, Lire météo | Reads room state and five-day metric forecasts. |
+| Fusionner données | Normalizes inputs, checks freshness and reuses a valid forecast cache. |
+| Décision chauffage | Calculates comfort target, protections, humidity status, actions and messages. |
+| Action = UPDATE ?, Appliquer overlay Tado | Determines if a change is needed; applies the new ON setpoint via the API. |
+| Mémoriser update, Aucune modification nécessaire, Journal décision | Records a successful update or no change and exposes the decision. |
+| Humiditer, Send a text message, Mémoriser alerte humidité | Filters, sends and records humidity notifications. |
+| Fenêtre ouverte à signaler ?, Telegram fenêtre ouverte, Mémoriser alerte fenêtre | Filters, sends and records open-window alerts and reminders. |
+| Mode d’emploi, Comprendre les alertes | Explanatory n8n sticky notes; not executable. |
+
+### Existing features retained
 
 - Manual Tado account and zone diagnostics, checking `HOME_ID`, `ZONE_ID` and the `HEATING` zone type.
 - Explicit HTTP errors and notification-blocking reasons: `tado_error_code`, `tado_error_message` and `humidity_alert_blocked_reason`.
@@ -100,7 +202,7 @@ n8n workflow that adjusts a Tado heating zone based on indoor temperature, weath
 6. In **HTTP Request**, configure Browserless and replace `YOUR_BROWSERLESS_TOKEN`. This node handles Tado authentication through the device code flow.
 7. Run **Diagnostic Tado (manuel)** and open **Résultat diagnostic Tado**. If `HOME_ID` is unknown, first find the correct `id` in `logements_accessibles`, configure it and run the diagnostic again. Then select the `id` of the intended `HEATING` room in `zones_disponibles` and enter it as `ZONE_ID`. Do not use the room's position in the list.
 8. Run the diagnostic again until it returns `ZONE_CONFIGUREE_TROUVEE`. This confirms that the room exists and has the correct type, not yet that its measurements are available. The diagnostic branch applies no heating setpoint and sends no Telegram message. Keep the `DIAGNOSTIC_TADO` expression: the manual trigger enables diagnostics, while the scheduler uses the heating branch.
-9. Publish/activate the workflow once the settings are verified. The scheduler runs every 30 minutes and can apply a real setpoint. Inspect its first execution: `tado_api_ok` and `quality.humidity_valid` should be `true`, with actual measurements present. When migrating, deactivate the old workflow so only one controller manages the zone.
+9. Publish/activate the workflow once the settings are verified. The scheduler runs on the hour and half-hour and can apply a real setpoint. Inspect its first execution: `tado_api_ok` and `quality.humidity_valid` should be `true`, with actual measurements present. When migrating, deactivate the old workflow so only one controller manages the zone.
 
 Static data stores tokens and history in your instance after successful executions of the published workflow. Manual tests do not persist this memory: they cannot by themselves confirm sustained humidity across executions. After a fresh import, the device code flow initializes authentication; a manual execution does not guarantee that newly obtained tokens will be retained for the next scheduled execution.
 
@@ -142,7 +244,7 @@ JSON, connections, JavaScript syntax and simulated decisions have been checked l
 
 ### Français
 
-Cette entrée décrit les évolutions du workflow **Chauffage** fourni le 02/10/2026. Le workflow complet est intégré à `Tado.json`, avec **Lire météo**, **Fusionner données** et **Décision chauffage** compatibles entre eux. L'export reste anonymisé et désactivé à l'import.
+Cette entrée historique décrit les évolutions du workflow **Chauffage** fourni le 02/10/2026. Le workflow complet est intégré à `Tado.json`, avec **Lire météo**, **Fusionner données** et **Décision chauffage** compatibles entre eux. L'export reste anonymisé et désactivé à l'import.
 
 - **Prévisions météo sur cinq jours** : **Lire météo** passe à l'opération OpenWeatherMap `5DayForecast`. Le nouveau code de **Décision chauffage** prévoit d'analyser jusqu'à 120 heures, réparties en cinq périodes glissantes de 24 heures, avec une importance décroissante pour les jours les plus éloignés.
 - **Anticipation à court terme** : les six prochaines heures pilotent les ajustements, avec un horizon configurable de 6 à 12 heures. Les jours suivants peuvent renforcer un signal proche, mais ne déclenchent pas seuls une modification.
@@ -240,8 +342,14 @@ Confirmation uses sensor measurement timestamps: reading the same sample repeate
 
 **Validation.** All 32 local checks and simulations passed, covering structure, syntax, zone diagnostics, HTTP errors, missing or stale measurements, humidity confirmation and reminders. They are not live tests of Telegram delivery or heating commands. Zone diagnostics and restored sensor readings were confirmed on the target installation; no alert on the first abnormal sample was the expected confirmation delay.
 
+## MAJ du 15/12/2026 / Update 2026-12-15
+
+- [Nuit adaptative et planification précise](#nouveautés-du-15122026--nuit-adaptative-et-planification-précise) — consigne de nuit dynamique, cron aligné, export public anonymisé, 22 scénarios hors ligne.
+- [Adaptive night setpoints and aligned scheduling](#update-2026-12-15--adaptive-night-setpoints-and-aligned-scheduling) — dynamic night target, aligned cron, anonymized export, 22 offline scenarios.
+
 ### Références / References
 
 - [Tado — REST API](https://help.tado.com/en/collections/15124268-rest-api)
 - [Tado — Device code authentication and refresh tokens](https://help.tado.com/en/articles/8565472-how-do-i-authenticate-to-access-the-rest-api)
 - [n8n — getWorkflowStaticData](https://docs.n8n.io/build/code-in-n8n/cookbook/built-in-methods-and-variables-examples/getworkflowstaticdata)
+
